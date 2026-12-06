@@ -1,0 +1,13 @@
+Challan Typer - Jay Kay Associates
+
+1. Install Python from python.org (tick "Add python.exe to PATH" during install).
+2. Open api_key.txt and replace paste-your-key-here with your Anthropic API key (starts with sk-). Save.
+   Without a key, use the Paste list button instead of Open challan photo.
+3. Double-click Start Challan Typer.bat. The first time it installs what it needs.
+4. In Mark Accounting: fill the bill header, click the Item search bar.
+5. In Challan Typer: copy the challan photo (WhatsApp: right-click > Copy) and press Ctrl+V,
+   or click Open challan photo. Check the lines, then click Type into bill.
+
+Emergency stop: move the mouse to the top-left corner of the screen.
+When your item list changes, replace Product_List.xlsx with the new export.
+See the Tutorial folder for pictures of each step.
