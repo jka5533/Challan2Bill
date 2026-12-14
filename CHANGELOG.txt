@@ -1,0 +1,35 @@
+Challan Typer - change log
+The version is shown in the window title. Newest first.
+
+1.2  (7 Dec 2026)
+  - Rates.xlsx keeps the date and time each rate was saved (DD-MM-YY HH:MM:SS).
+  - The Check column shows when a saved rate was last updated.
+
+1.1  (7 Dec 2026)
+  - New Rate column. Rates saved in Rates.xlsx are filled in automatically.
+  - Double-click Rate to type a different rate, or clear it to keep the rate the bill shows.
+  - Rates you type are saved to Rates.xlsx (one rate per item, all customers) and used next time.
+  - With a rate the bot types: code, Enter, qty, Right arrow, rate, Down arrow.
+    Without a rate: code, Enter, qty, Down arrow (as before).
+  - Built on the 6 Dec version. The 1.0 changes (Challan2Bill Bot name, typing the item
+    name for clashing codes, search-box size fix) were rolled back on 7 Dec.
+
+0.6  (6 Dec 2026)
+  - Corrections shared between PCs through the Drive folder (merged, never overwritten).
+  - "Import corrections" button. Product list always read from the program's own folder.
+
+0.5  (6 Dec 2026)
+  - Paste challan photo from the clipboard (Ctrl+V or "Paste photo").
+
+0.4  (5 Dec 2026)
+  - Launcher fixed for PCs where Python is started with "python".
+
+0.3  (4 Dec 2026)
+  - Starts from the Item search bar and moves to Item Code by itself.
+
+0.2  (4 Dec 2026)
+  - "Type into bill" button: switches back to the bill and types there.
+
+0.1  (4 Dec 2026)
+  - First version: read challan photo, find item codes, check list, type code + qty,
+    answer Yes to "Repeat Last Invoice", stop if anything unexpected appears.

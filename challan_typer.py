@@ -1,17 +1,24 @@
 """
-Challan Typer - Jay Kay Associates
-----------------------------------
+Challan Typer v1.4 - Jay Kay Associates
+---------------------------------------
 Reads a handwritten challan photo, finds each item's code from Product_List.xlsx,
 lets you check the list, then types it into the Mark Accounting Sales Invoice grid.
 
 For every line the bot presses:
-    item code, Enter, [Yes if "Repeat Last Invoice Info?" pops up], qty, Down arrow
-Rates, discounts and everything else are left to you.
+    item code (or the full item name, see below), Enter, [Yes if "Repeat Last Invoice Info?" pops up], qty,
+    [Right arrow, rate - only if the line has a rate], Down arrow
+A blank rate keeps the rate Mark Accounting shows. Discounts are left to you.
+
+When an item code is also part of other codes (AB412 / AB4120), Mark Accounting can list the
+other item first and Enter would pick it. For those items the bot types the full item name in
+the Item search bar instead (Right arrow from Item Code), and goes back for the next code line.
 
 Files kept next to this script:
     Product_List.xlsx    your item list (Item Code / Item / Units)
     api_key.txt          your Anthropic API key (needed only for reading photos)
     learned_codes.json   challan wording -> item code, learned from your corrections
+    Rates.xlsx           rate per item (same for all customers) with the date and time it was
+                         saved (DD-MM-YY HH:MM:SS), saved when you type a rate
     settings.json        remembered paths
 
 How to use: fill the bill header, put the cursor in the Item search bar, then in this
@@ -21,6 +28,7 @@ Stop the bot at any time: move the mouse to the top-left corner of the screen.
 """
 
 import base64
+import bisect
 import ctypes
 import io
 import json
@@ -37,6 +45,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 # ----------------------------------------------------------------------------------
 # Settings you may need to adjust
 # ----------------------------------------------------------------------------------
+VERSION = "1.6"                      # bump on every change and add a line to CHANGELOG.txt
 HOTKEY = "f11"                       # press this in the bill to start typing
 BILL_TITLE = "Sales Invoice"        # title of the bill window in Mark Accounting
 POPUP_TITLE = "Mark Accounting"      # title of the "Repeat Last Invoice Info?" box
@@ -45,7 +54,18 @@ POPUP_ANSWER_KEY = "enter"           # Yes is the highlighted button, so Enter =
 KEYS_BEFORE_START = ["left"]         # from the Item search bar to the Item Code search bar
 KEY_AFTER_CODE = "enter"
 KEY_AFTER_QTY = "down"
+KEY_QTY_TO_RATE = "right"            # from Qty to Rate in the bill (only when a rate is given)
 TYPE_INTERVAL = 0.03                 # seconds between typed characters
+SEARCH_MATCHES = "contains"          # how Mark Accounting's search bars match: "contains" or "startswith"
+KEY_CODE_TO_NAME = "right"           # Item Code search bar -> Item search bar
+KEY_NAME_TO_CODE = "left"            # Item search bar -> Item Code search bar
+CURSOR_AFTER_LINE = "same"           # where the cursor is after the Down arrow:
+                                     # "same" = stays in the search bar the last line was typed in
+                                     #          (Item after an item name, Item Code after a code)
+                                     # "code" = always back in the Item Code search bar
+CHECK_FOCUS = False                  # True = also ask Windows which search bar has the cursor
+                                     # (off: in Mark Accounting this gave the wrong answer)
+WAIT_BEFORE_ENTER_NAME = 0.4         # let the list filter after typing a long name
 WAIT_AFTER_CODE = 0.7                # time for the app to fill the line / show popup
 WAIT_AFTER_LINE = 0.5
 MODEL = "claude-opus-5-5"            # model used to read photos and pick codes
@@ -62,6 +82,7 @@ HERE = os.path.dirname(os.path.abspath(sys.argv[0] if sys.argv[0] else __file__)
 SETTINGS_FILE = os.path.join(HERE, "settings.json")
 LEARNED_FILE = os.path.join(HERE, "learned_codes.json")
 API_KEY_FILE = os.path.join(HERE, "api_key.txt")
+RATES_FILE = os.path.join(HERE, "Rates.xlsx")
 
 
 # ----------------------------------------------------------------------------------
@@ -111,6 +132,99 @@ def parse_qty(s):
     return float(m.group(0)) if m else None
 
 
+def parse_rate(s):
+    """'127.75', '1,250', 'Rs 90' -> float. '' -> None. Raises ValueError if not a number."""
+    s = str(s).strip().replace(",", "")
+    if not s:
+        return None
+    m = re.search(r"\d+(?:\.\d+)?", s)
+    if not m:
+        raise ValueError("not a number")
+    return float(m.group(0))
+
+
+# ----------------------------------------------------------------------------------
+# Rates sheet (Rates.xlsx): one rate per item, same for all customers
+# ----------------------------------------------------------------------------------
+def load_rates():
+    """{CODE: {"code", "item", "rate", "updated"}} from Rates.xlsx (empty if missing)."""
+    out = {}
+    if not os.path.exists(RATES_FILE):
+        return out
+    import openpyxl
+    wb = openpyxl.load_workbook(RATES_FILE, read_only=True, data_only=True)
+    try:
+        rows = wb.worksheets[0].iter_rows(values_only=True)
+        header = [str(h or "").strip().lower() for h in next(rows, ())]
+        if "item code" not in header or "rate" not in header:
+            return out
+        ci, ri = header.index("item code"), header.index("rate")
+        ni = header.index("item") if "item" in header else None
+        ui = header.index("updated") if "updated" in header else None
+        for r in rows:
+            if not r or ci >= len(r) or ri >= len(r) or r[ci] is None:
+                continue
+            try:
+                rate = parse_rate(r[ri])
+            except ValueError:
+                continue
+            if rate is None:
+                continue
+            code = str(r[ci]).strip()
+            out[code.upper()] = {"code": code, "rate": rate,
+                                 "item": (r[ni] if ni is not None and ni < len(r) else "") or "",
+                                 "updated": r[ui] if ui is not None and ui < len(r) else None}
+    finally:
+        wb.close()
+    return out
+
+
+def fmt_updated(v):
+    """Timestamp from Rates.xlsx as DD-MM-YY HH:MM:SS ('' if none)."""
+    import datetime
+    if isinstance(v, datetime.datetime):
+        return v.strftime("%d-%m-%y %H:%M:%S")
+    if isinstance(v, datetime.date):
+        return v.strftime("%d-%m-%y")
+    return str(v or "").strip()
+
+
+def save_rates(updates):
+    """updates: {code: (rate, item name)}. Merged into the latest Rates.xlsx, then saved.
+    Raises PermissionError if the file is open in Excel."""
+    import datetime
+    import openpyxl
+    from openpyxl.styles import Font
+    data = load_rates()
+    now = datetime.datetime.now().replace(microsecond=0)
+    for code, (rate, item) in updates.items():
+        data[str(code).strip().upper()] = {"code": str(code).strip(), "rate": rate, "item": item, "updated": now}
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Rates"
+    ws.append(["Item Code", "Item", "Rate", "Updated"])
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for e in sorted(data.values(), key=lambda e: (str(e["item"]).lower(), e["code"].lower())):
+        ws.append([e["code"], e["item"], e["rate"], e["updated"]])
+    for row in ws.iter_rows(min_row=2):
+        row[2].number_format = "0.00"
+        row[3].number_format = "dd-mm-yy hh:mm:ss"
+    for col, w in zip("ABCD", (18, 45, 12, 20)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A2"
+    tmp = RATES_FILE[:-5] + ".saving.xlsx"
+    wb.save(tmp)
+    try:
+        os.replace(tmp, RATES_FILE)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise PermissionError("Rates.xlsx is open in Excel. Close it and the rates will be saved next time.")
+
+
 # ----------------------------------------------------------------------------------
 # Item list and search
 # ----------------------------------------------------------------------------------
@@ -157,6 +271,7 @@ class ItemList:
             raise ValueError("Could not find 'Item Code' and 'Item' columns in the first sheet.")
         self.items = []          # list of (code, name, unit)
         self.problems = []
+        self.numeric = set()     # codes Excel stored as numbers: a leading 0 may be lost (020807 -> 20807)
         for r in rows:
             code, name = r[ci], r[ni]
             if code is None or name is None:
@@ -168,6 +283,8 @@ class ItemList:
                 self.problems.append((str(code), name))
                 continue
             code = str(code).strip()
+            if isinstance(r[ci], (int, float)):
+                self.numeric.add(code.upper())
             self.items.append((code, str(name).strip(), str(r[ui] or "").strip() if ui is not None else ""))
         wb.close()
         self.by_code = {c.upper(): (c, n, u) for c, n, u in self.items}
@@ -179,6 +296,78 @@ class ItemList:
         n = len(self.items)
         self.idf = {t: math.log(1 + n / c) for t, c in df.items()}
         self.words = sorted(t for t in df if t.isalpha())
+        self._build_entry_index()
+
+    # ---- code or full name? -----------------------------------------------------
+    def _build_entry_index(self):
+        self._codesU = [c.upper() for c, n, u in self.items]
+        self._namesL = [n.lower() for c, n, u in self.items]
+        self._allc = "\x00".join(self._codesU)
+        self._alln = "\x00".join(self._namesL)
+        self._sc, self._sn = [], []
+        pos = 0
+        for c in self._codesU:
+            self._sc.append(pos)
+            pos += len(c) + 1
+        pos = 0
+        for nm in self._namesL:
+            self._sn.append(pos)
+            pos += len(nm) + 1
+        self._idx = {c: i for i, c in enumerate(self._codesU)}
+        self._entry_cache = {}
+
+    @staticmethod
+    def _find(needle, hay, starts, strings):
+        out = set()
+        i = hay.find(needle)
+        while i != -1:
+            out.add(bisect.bisect_right(starts, i) - 1)
+            i = hay.find(needle, i + 1)
+        if SEARCH_MATCHES == "startswith":
+            out = {j for j in out if strings[j].startswith(needle)}
+        return out
+
+    def _above(self, target, matches):
+        """Items Mark Accounting may list above the target (its list is sorted by item name)."""
+        tn = self.items[target][1]
+        out = []
+        for j in matches:
+            if j != target:
+                n = self.items[j][1]
+                if n.lower() <= tn.lower() or n < tn:
+                    out.append(n)
+        return sorted(out, key=str.lower)
+
+    def entry(self, code):
+        """How to enter this item: ('code' or 'name', text to type, sure, item that may come up first)."""
+        key = str(code).strip().upper()
+        if key in self._entry_cache:
+            return self._entry_cache[key]
+        i = self._idx.get(key)
+        if i is None:
+            return ("code", str(code).strip(), True, "")
+        c, n, u = self.items[i]
+        if key in self.numeric and all(32 <= ord(ch) < 127 for ch in n):
+            # number-only code from Excel: the real code may start with 0, so type the name
+            above_n = self._above(i, self._find(n.lower(), self._alln, self._sn, self._namesL))
+            res = ("name", n, not above_n, above_n[0] if above_n else "")
+            self._entry_cache[key] = res
+            return res
+        above_c = self._above(i, self._find(key, self._allc, self._sc, self._codesU))
+        if not above_c:
+            res = ("code", c, True, "")
+        elif not all(32 <= ord(ch) < 127 for ch in n):          # can't type this name safely
+            res = ("code", c, False, above_c[0])
+        else:
+            above_n = self._above(i, self._find(n.lower(), self._alln, self._sn, self._namesL))
+            if not above_n:
+                res = ("name", n, True, "")
+            elif len(above_n) <= len(above_c):
+                res = ("name", n, False, above_n[0])
+            else:
+                res = ("code", c, False, above_c[0])
+        self._entry_cache[key] = res
+        return res
 
     def get(self, code):
         return self.by_code.get(str(code).strip().upper())
@@ -418,6 +607,23 @@ def window_texts(h):
     return " ".join(texts)
 
 
+def focused_control():
+    """Handle of the control that has the keyboard focus (0 if unknown). Windows only."""
+    class GUITHREADINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+                    ("hwndActive", ctypes.c_void_p), ("hwndFocus", ctypes.c_void_p),
+                    ("hwndCapture", ctypes.c_void_p), ("hwndMenuOwner", ctypes.c_void_p),
+                    ("hwndMoveSize", ctypes.c_void_p), ("hwndCaret", ctypes.c_void_p),
+                    ("rcCaret", ctypes.c_long * 4)]
+    try:
+        gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+        if ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(gti)):
+            return gti.hwndFocus or 0
+    except Exception:
+        pass
+    return 0
+
+
 def is_dialog(h):
     """True for a standard Windows message box (class #32770)."""
     try:
@@ -447,21 +653,38 @@ class Typer:
         if main_title.startswith("Challan Typer") or main_title.startswith("Choose item") or main_title.startswith("Paste list"):
             raise RuntimeError("Click the Item search bar in the bill first, then press %s." % HOTKEY.upper())
         self.log("Typing into: %s" % (main_title or "(no title)"))
+        item_box = focused_control() if CHECK_FOCUS else 0   # the Item search bar (where you left the cursor)
         for k in KEYS_BEFORE_START:                  # move cursor to the Item Code search bar
             pyautogui.press(k)
             time.sleep(0.2)
-        for i, (code, qty) in enumerate(lines, 1):
+        code_box = focused_control() if CHECK_FOCUS else 0
+        can_see = bool(item_box and code_box and item_box != code_box)
+        col = "code"                                 # which search bar the cursor is in
+        for i, (mode, text, qty, rate) in enumerate(lines, 1):
             h, t = fg_window()
             if h != main_h:
                 raise RuntimeError("Stopped before line %d: another window came in front (%s)." % (i, t))
-            pyautogui.write(code, interval=TYPE_INTERVAL)
+            if can_see:
+                f = focused_control()
+                col = "code" if f == code_box else "name" if f == item_box else col
+            if mode != col:                          # switch between Item Code and Item search bars
+                pyautogui.press(KEY_CODE_TO_NAME if mode == "name" else KEY_NAME_TO_CODE)
+                time.sleep(0.2)
+            pyautogui.write(text, interval=TYPE_INTERVAL)
+            if mode == "name":
+                time.sleep(WAIT_BEFORE_ENTER_NAME)
             pyautogui.press(KEY_AFTER_CODE)
             time.sleep(WAIT_AFTER_CODE)
             self._handle_popup(main_h, i)
             pyautogui.write(qty, interval=TYPE_INTERVAL)
+            if rate:                                 # move to Rate and type over the bill's rate
+                pyautogui.press(KEY_QTY_TO_RATE)
+                time.sleep(0.15)
+                pyautogui.write(rate, interval=TYPE_INTERVAL)
             pyautogui.press(KEY_AFTER_QTY)
             time.sleep(WAIT_AFTER_LINE)
-            self.log("Line %d typed: %s  qty %s" % (i, code, qty), done_line=i)
+            col = "code" if CURSOR_AFTER_LINE == "code" else mode   # Item bar after a name line
+            self.log("Line %d typed: %s  qty %s%s" % (i, text, qty, ("  rate " + rate) if rate else ""), done_line=i)
 
     def _handle_popup(self, main_h, i):
         import pyautogui
@@ -491,61 +714,94 @@ class Typer:
 # Window
 # ----------------------------------------------------------------------------------
 class App:
-    COLS = ("sn", "text", "code", "name", "qty", "unit", "check")
+    COLS = ("sn", "text", "code", "name", "qty", "rate", "unit", "check")
 
     def __init__(self, root):
         self.root = root
-        root.title("Challan Typer - Jay Kay Associates")
+        root.title("Challan Typer v%s - Jay Kay Associates" % VERSION)
         root.geometry("1150x620")
         root.attributes("-topmost", True)
         self.settings = load_json(SETTINGS_FILE, {})
         self.learned = load_json(LEARNED_FILE, {})
+        self.rates = {}
+        self.pending_rates = {}                     # typed rates not yet saved (file was open)
         self.items = None
         self.rows = []
         self.q = queue.Queue()
         self.busy = False
 
-        bar = ttk.Frame(root, padding=6)
-        bar.pack(fill="x")
+        root.minsize(720, 380)
+        style = ttk.Style()
+        style.configure("Go.TButton", font=("Segoe UI", 11, "bold"), padding=(14, 6))
+
+        # ---- top bar: loading a challan (More menu on the right is packed first, so it never drops off)
+        bar = ttk.Frame(root, padding=(6, 6, 6, 2))
+        bar.pack(side="top", fill="x")
+        more = ttk.Menubutton(bar, text="More")
+        menu = tk.Menu(more, tearoff=False)
+        menu.add_command(label="Import corrections…", command=self.import_learned)
+        menu.add_command(label="Item list…", command=self.choose_item_list)
+        more["menu"] = menu
+        more.pack(side="right")
         ttk.Button(bar, text="Paste photo (Ctrl+V)", command=self.paste_photo).pack(side="left")
-        ttk.Button(bar, text="Open challan photo", command=self.open_photo).pack(side="left", padx=4)
+        ttk.Button(bar, text="Open photo…", command=self.open_photo).pack(side="left", padx=(4, 0))
+        ttk.Button(bar, text="Paste list…", command=self.paste_list).pack(side="left", padx=(4, 12))
+        ttk.Button(bar, text="Add line", command=self.add_line).pack(side="left")
+        ttk.Button(bar, text="Delete line(s)", command=self.delete_lines).pack(side="left", padx=(4, 0))
         root.bind("<Control-v>", lambda e: self.paste_photo())
         root.bind("<Control-V>", lambda e: self.paste_photo())
-        ttk.Button(bar, text="Paste list", command=self.paste_list).pack(side="left", padx=4)
-        ttk.Button(bar, text="Add line", command=self.add_line).pack(side="left")
-        ttk.Button(bar, text="Delete line(s)", command=self.delete_lines).pack(side="left", padx=4)
-        ttk.Button(bar, text="Item list…", command=self.choose_item_list).pack(side="right")
-        ttk.Button(bar, text="Import corrections…", command=self.import_learned).pack(side="right", padx=4)
-        self.type_btn = ttk.Button(bar, text="▶ Type into bill", command=lambda: self.start_typing(from_button=True))
-        self.type_btn.pack(side="left", padx=12)
-        ttk.Label(bar, text="Double-click Item Code or Qty to change it").pack(side="right", padx=10)
 
-        frame = ttk.Frame(root)
-        frame.pack(fill="both", expand=True, padx=6)
+        # ---- bottom bar: packed before the list, so it always stays on screen
+        bottom = ttk.Frame(root, padding=(6, 4, 6, 6))
+        bottom.pack(side="bottom", fill="x")
+        self.type_btn = ttk.Button(bottom, text="▶  Type into bill", style="Go.TButton",
+                                   command=lambda: self.start_typing(from_button=True))
+        self.type_btn.pack(side="right")
+        self.ready = tk.StringVar(value="")
+        ttk.Label(bottom, textvariable=self.ready, font=("Segoe UI", 10, "bold")).pack(side="right", padx=10)
+        self.status = tk.StringVar(value="Loading item list…")
+        ttk.Label(bottom, textvariable=self.status, foreground="#1a4f8b").pack(side="left", fill="x", expand=True)
+
+        # ---- the list, with both scrollbars
+        frame = ttk.Frame(root, padding=(6, 0))
+        frame.pack(side="top", fill="both", expand=True)
         self.tree = ttk.Treeview(frame, columns=self.COLS, show="headings", selectmode="extended")
-        heads = {"sn": ("#", 40), "text": ("Challan says", 260), "code": ("Item Code", 120),
-                 "name": ("Item (from list)", 330), "qty": ("Qty", 70), "unit": ("Unit", 55),
-                 "check": ("Check", 230)}
+        heads = {"sn": ("#", 36, 30), "text": ("Challan says", 220, 140), "code": ("Item Code", 115, 90),
+                 "name": ("Item (from list)", 280, 160), "qty": ("Qty", 60, 50), "rate": ("Rate", 70, 55),
+                 "unit": ("Unit", 50, 40), "check": ("Check", 260, 160)}
         for c in self.COLS:
-            self.tree.heading(c, text=heads[c][0])
-            self.tree.column(c, width=heads[c][1], anchor="w", stretch=c in ("name", "check"))
-        sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+            title, width, minw = heads[c]
+            self.tree.heading(c, text=title)
+            self.tree.column(c, width=width, minwidth=minw, anchor="w", stretch=c in ("name", "check"))
+        ysb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
         self.tree.tag_configure("bad", background="#ffd6d6")
         self.tree.tag_configure("low", background="#fff2c2")
         self.tree.tag_configure("ok", background="#ffffff")
         self.tree.tag_configure("done", foreground="#888888")
         self.tree.bind("<Double-1>", self.on_double)
         self.tree.bind("<Delete>", lambda e: self.delete_lines())
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
 
-        bottom = ttk.Frame(root, padding=6)
-        bottom.pack(fill="x")
-        self.status = tk.StringVar(value="Loading item list…")
-        ttk.Label(bottom, textvariable=self.status, foreground="#1a4f8b").pack(side="left")
-        self.ready = tk.StringVar(value="")
-        ttk.Label(bottom, textvariable=self.ready, font=("Segoe UI", 10, "bold")).pack(side="right")
+        # ---- show / hide columns (right-click a column heading, or More > Show / hide columns)
+        hidden = set(self.settings.get("hidden_columns", []))
+        self.col_shown = {c: tk.BooleanVar(value=c not in hidden) for c in self.COLS}
+        self.cols_menu = tk.Menu(root, tearoff=False)
+        for c in self.COLS:
+            self.cols_menu.add_checkbutton(label="# (line no.)" if c == "sn" else heads[c][0],
+                                           variable=self.col_shown[c], command=self.apply_columns)
+        self.cols_menu.add_separator()
+        self.cols_menu.add_command(label="Show all columns", command=self.show_all_columns)
+        menu.insert_cascade(0, label="Show / hide columns", menu=self.cols_menu)
+        menu.insert_separator(1)
+        self.tree.bind("<Button-3>", self.on_right_click)
+        self.apply_columns(save=False)
 
         self.bill_h = None
         root.after(100, self.load_items)
@@ -561,7 +817,7 @@ class App:
             messagebox.showinfo("Item list", "Choose your Product_List.xlsx (Item Code / Item / Units).")
             path = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx")])
             if not path:
-                self.status.set("No item list loaded. Click 'Item list…'.")
+                self.status.set("No item list loaded. Use More > Item list….")
                 return
         try:
             self.items = ItemList(path)
@@ -573,6 +829,7 @@ class App:
         msg = "%d items loaded from %s." % (len(self.items.items), os.path.basename(path))
         if self.items.problems:
             msg += "  %d codes look damaged by Excel." % len(self.items.problems)
+        msg += "  Double-click a cell to change it. Right-click a heading to hide columns."
         self.status.set(msg)
         self.refresh()
 
@@ -627,7 +884,26 @@ class App:
         self.q.put(("status", "Finding item codes for %d lines…" % len(rows)))
         self.learned = load_json(LEARNED_FILE, self.learned)      # pick up other devices' corrections
         pick_codes(rows, self.items, self.learned)
+        self.fill_rates(rows)
         return rows
+
+    def fill_rates(self, rows):
+        """Put the saved rate (Rates.xlsx) on each line. Lines with a rate you typed are left alone."""
+        try:
+            self.rates = load_rates()
+        except Exception as e:
+            self.q.put(("status", "Could not read Rates.xlsx: %s" % e))
+        for code, (rate, item) in self.pending_rates.items():
+            self.rates[code.upper()] = {"code": code, "rate": rate, "item": item, "updated": None, "pending": True}
+        for r in rows:
+            self.set_saved_rate(r)
+
+    def set_saved_rate(self, r):
+        if r.get("rate_src") == "user":
+            return
+        e = self.rates.get(str(r.get("code", "")).strip().upper())
+        r["rate"] = e["rate"] if e else None
+        r["rate_src"] = "sheet" if e else ""
 
     def paste_list(self):
         if not self.items:
@@ -645,6 +921,7 @@ class App:
                 def job():
                     self.learned = load_json(LEARNED_FILE, self.learned)
                     pick_codes(rows, self.items, self.learned)
+                    self.fill_rates(rows)
                     return rows
                 self.run_bg("Finding item codes…", job)
         ttk.Button(win, text="Use this list", command=go).pack(pady=4)
@@ -678,6 +955,22 @@ class App:
         unit = (r.get("unit") or "").lower()
         if unit.startswith("kg") and hit[2].lower() != "kg":
             return "low", "Challan says Kg, item is in %s" % hit[2]
+        if r.get("rate") is not None and r["rate"] <= 0:
+            return "low", "Rate is 0 - check it"
+        mode, text, sure, other = self.items.entry(hit[0])
+        if not sure:
+            return "low", "Check in bill after typing: '%s' may come up first" % other
+        if mode == "name":
+            note = (note + "  Will type item name").strip()
+        if r.get("rate_src") == "user":
+            note = (note + "  New rate, will be saved").strip()
+        elif r.get("rate_src") == "sheet":
+            e = self.rates.get(str(r.get("code", "")).strip().upper(), {})
+            if e.get("pending"):
+                note = (note + "  Rate waiting to be saved").strip()
+            else:
+                when = fmt_updated(e.get("updated"))
+                note = (note + ("  Rate saved " + when if when else "  Rate from Rates.xlsx")).strip()
         return "ok", note or ("Learned earlier" if conf == "learned" else "")
 
     def refresh(self):
@@ -690,27 +983,82 @@ class App:
             tags = (tag, "done") if r.get("done") else (tag,)
             self.tree.insert("", "end", iid=str(i), tags=tags, values=(
                 i + 1, r.get("text", ""), r.get("code", ""), hit[1] if hit else "",
-                fmt_qty(r["qty"]) if r.get("qty") is not None else "", hit[2] if hit else r.get("unit", ""), chk))
+                fmt_qty(r["qty"]) if r.get("qty") is not None else "",
+                fmt_qty(r["rate"]) if r.get("rate") is not None else "",
+                hit[2] if hit else r.get("unit", ""), chk))
         if not self.rows:
             self.ready.set("")
         elif bad:
-            self.ready.set("Fix the %d red line(s) before typing" % bad)
+            self.ready.set("Fix the %d red line(s) first" % bad)
         else:
-            self.ready.set("Ready: click  ▶ Type into bill")
+            self.ready.set("Ready")
+        try:
+            self.type_btn.state(["disabled"] if (bad or not self.rows) else ["!disabled"])
+        except Exception:
+            pass
+
+    def on_select(self, _ev=None):
+        """Show the full Check note of the selected line (the column may be cut off)."""
+        sel = self.tree.selection()
+        if len(sel) == 1 and self.items:
+            i = int(sel[0])
+            if 0 <= i < len(self.rows):
+                r = self.rows[i]
+                hit = self.items.get(r.get("code", ""))
+                chk = self.check_text(r)[1]
+                self.status.set("Line %d: %s%s" % (i + 1, hit[1] if hit else r.get("text", ""),
+                                                    ("  —  " + chk) if chk else ""))
+
+    def apply_columns(self, save=True):
+        shown = [c for c in self.COLS if self.col_shown[c].get()]
+        if not shown:                                # never hide every column
+            self.col_shown["code"].set(True)
+            shown = ["code"]
+        self.tree["displaycolumns"] = shown
+        if save:
+            self.settings["hidden_columns"] = [c for c in self.COLS if not self.col_shown[c].get()]
+            save_json(SETTINGS_FILE, self.settings)
+
+    def show_all_columns(self):
+        for v in self.col_shown.values():
+            v.set(True)
+        self.apply_columns()
+
+    def on_right_click(self, ev):
+        if self.tree.identify_region(ev.x, ev.y) == "heading":
+            self.cols_menu.tk_popup(ev.x_root, ev.y_root)
 
     def on_double(self, ev):
         iid = self.tree.identify_row(ev.y)
         col = self.tree.identify_column(ev.x)
-        if not iid:
+        if not iid or not col or col == "#0":
             return
         r = self.rows[int(iid)]
-        name = self.COLS[int(col[1:]) - 1]
+        name = self.tree.column(col, "id")           # works with hidden columns too
         if name == "qty":
             v = simpledialog.askstring("Qty", "Qty for: %s" % r["text"],
                                        initialvalue=fmt_qty(r["qty"]) if r.get("qty") is not None else "",
                                        parent=self.root)
             if v is not None:
                 r["qty"] = parse_qty(v)
+                self.refresh()
+        elif name == "rate":
+            hit = self.items.get(r.get("code", "")) if self.items else None
+            v = simpledialog.askstring(
+                "Rate", "Rate for: %s\n\nLeave blank to keep the rate the bill shows.\n"
+                        "A rate you type here is saved for this item (all customers)." % (hit[1] if hit else r["text"]),
+                initialvalue=fmt_qty(r["rate"]) if r.get("rate") is not None else "", parent=self.root)
+            if v is not None:
+                try:
+                    rate = parse_rate(v)
+                except ValueError:
+                    return messagebox.showerror("Rate", "'%s' is not a number." % v)
+                if rate is None:
+                    r["rate"], r["rate_src"] = None, "blank"     # keep the bill's rate this time
+                elif r.get("rate_src") == "sheet" and rate == r.get("rate"):
+                    pass
+                else:
+                    r["rate"], r["rate_src"] = rate, "user"
                 self.refresh()
         elif name == "text":
             v = simpledialog.askstring("Challan says", "Wording on the challan:", initialvalue=r["text"], parent=self.root)
@@ -746,6 +1094,7 @@ class App:
                 r["code"] = shown[sel[0]][0]
                 r["conf"] = "user"
                 r["note"] = ""
+                self.set_saved_rate(r)
                 win.destroy()
                 self.refresh()
         var.trace_add("write", fill)
@@ -813,7 +1162,12 @@ class App:
         except Exception as e:
             self.status.set("Could not save learned codes: %s" % e)
         self.learned = latest
-        lines = [(self.items.get(r["code"])[0], fmt_qty(r["qty"])) for r in todo]
+        lines = [self.items.entry(r["code"])[:2] + (fmt_qty(r["qty"]),
+                  fmt_qty(r["rate"]) if r.get("rate") is not None else "") for r in todo]
+        for r in todo:                              # rates you typed -> Rates.xlsx
+            if r.get("rate_src") == "user" and r.get("rate") is not None:
+                hit = self.items.get(r["code"])
+                self.pending_rates[hit[0]] = (r["rate"], hit[1])
         start_index = self.rows.index(todo[0])
         self.busy = True
         self.status.set("Typing %d lines… (move mouse to top-left corner to stop)" % len(lines))
@@ -827,7 +1181,21 @@ class App:
                 self.q.put(("typed", len(lines)))
             except Exception as e:
                 self.q.put(("error", "Typing stopped: %s" % e))
+            finally:
+                self.save_pending_rates()
         threading.Thread(target=worker, daemon=True).start()
+
+    def save_pending_rates(self):
+        if not self.pending_rates:
+            return
+        todo = dict(self.pending_rates)
+        try:
+            save_rates(todo)
+            for k in todo:
+                self.pending_rates.pop(k, None)
+            self.q.put(("rates", "%d rate(s) saved to Rates.xlsx." % len(todo)))
+        except Exception as e:
+            self.q.put(("rates_failed", str(e)))
 
     def poll(self):
         try:
@@ -851,6 +1219,10 @@ class App:
                 elif kind == "typed":
                     self.busy = False
                     self.status.set("Done: %d lines typed. Now check rates and discounts in the bill." % data)
+                elif kind == "rates":
+                    self.status.set(self.status.get() + "  " + data)
+                elif kind == "rates_failed":
+                    messagebox.showwarning("Rates not saved yet", data)
                 elif kind == "error":
                     self.busy = False
                     self.status.set(data)
