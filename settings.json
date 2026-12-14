@@ -1,3 +1,6 @@
 {
-  "item_list": "G:\\My Drive\\Claude Project\\Challan Typer\\Product_List.xlsx"
+  "item_list": "G:\\My Drive\\Claude Project\\Challan Typer\\Product_List.xlsx",
+  "hidden_columns": [
+    "text"
+  ]
 }
